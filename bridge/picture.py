@@ -19,8 +19,16 @@ _ready = False
 
 
 def _matrix(level: int) -> ctypes.Array:
-    gain = max(0, min(100, int(level))) / 50
-    shift = (1.0 - gain) / 2
+    clamped = max(0, min(100, int(level)))
+    if clamped <= 50:
+        gain = clamped / 50
+        shift = (1.0 - gain) / 2
+    else:
+        # Anchor the white point at 1.0 when strengthening contrast so light
+        # grays, borders, and muted text on white pages darken instead of
+        # clipping to pure white in screenshots and screen recordings.
+        gain = 1.0 + ((clamped - 50) / 50) * 0.6
+        shift = 1.0 - gain
     return (ctypes.c_float * 25)(
         gain, 0, 0, 0, 0,
         0, gain, 0, 0, 0,
@@ -46,5 +54,5 @@ def set_contrast(level: int) -> bool:
 
 
 def reset() -> None:
-    if _ready:
-        set_contrast(50)
+    set_contrast(50)
+

@@ -7,7 +7,7 @@ import os
 import queue
 import threading
 
-from bridge.ddc import BRIGHTNESS, CONTRAST, Ddc, DdcError
+from bridge.ddc import BRIGHTNESS, Ddc, DdcError
 from bridge.picture import reset as reset_picture
 from bridge.picture import set_contrast as set_picture_contrast
 from bridge.gamma import Gamma, GammaError
@@ -76,7 +76,7 @@ class Service:
         self.error: str | None = None
         self.brightness = 0
         self.brightness_max = 100
-        self.contrast = 75
+        self.contrast = 50
         self.contrast_max = 100
         self.veil = 0
         self.warmth = 0
@@ -90,6 +90,7 @@ class Service:
             self.gamma.present(0, 0)
         except GammaError:
             pass
+        reset_picture()
         self.veil_window.start()
         self._worker.start()
         self.refresh_monitor(apply_saved=True)
@@ -103,6 +104,7 @@ class Service:
             self.gamma.present(0, 0)
         except GammaError:
             pass
+        reset_picture()
         if self._touched:
             self._save_now()
         self.ddc.close()
@@ -139,18 +141,20 @@ class Service:
         info = describe(identify(), geometry())
         try:
             current, maximum = self.ddc.get_vcp(BRIGHTNESS)
-            contrast, contrast_max = self.ddc.get_vcp(CONTRAST)
         except DdcError:
             with self._lock:
                 self.connected = False
                 self.monitor = info
                 self.error = DDC_ERROR
                 if apply_saved:
+                    self.contrast = _clamp(int(self._saved.get("contrast", 50)), 100)
                     self.veil = _clamp(int(self._saved.get("veil", 0) or 0), VEIL_MAX)
                     self.warmth = _clamp(int(self._saved.get("warmth", 0) or 0), 100)
+                contrast_value = self.contrast
                 veil_level = self.veil
                 warmth_level = self.warmth
                 snap = self._snapshot()
+            self._hw.put(("contrast", contrast_value))
             self._paint(snap["brightness"], veil_level, warmth_level)
             self.veil_window.note(snap["brightness"], osd=False)
             self._publish(snap)
@@ -161,18 +165,18 @@ class Service:
         saved_veil = _clamp(int(self._saved.get("veil", 0)), VEIL_MAX) if apply_saved else self.veil
         saved_warmth = _clamp(int(self._saved.get("warmth", 0)), 100) if apply_saved else self.warmth
         brightness = int(current)
-        contrast_value = int(contrast)
+        contrast_value = self.contrast
         if saved_brightness is not None:
             brightness = _clamp(int(saved_brightness), int(maximum) or 100)
         if saved_contrast is not None:
-            contrast_value = _clamp(int(saved_contrast), int(contrast_max) or 100)
+            contrast_value = _clamp(int(saved_contrast), 100)
 
         with self._lock:
             self.connected = True
             self.error = None
             self.monitor = info
             self.brightness_max = int(maximum) or 100
-            self.contrast_max = int(contrast_max) or 100
+            self.contrast_max = 100
             self.brightness = brightness
             self.contrast = contrast_value
             self.veil = saved_veil
@@ -182,8 +186,7 @@ class Service:
 
         if saved_brightness is not None and brightness != int(current):
             self._hw.put(("brightness", brightness))
-        if saved_contrast is not None:
-            self._hw.put(("contrast", contrast_value))
+        self._hw.put(("contrast", contrast_value))
         self._paint(snap["brightness"], snap["veil"], saved_warmth)
         self.veil_window.note(snap["brightness"], osd=False)
         self._publish(snap)
@@ -309,18 +312,19 @@ class Service:
             for key, value in pending:
                 latest[key] = value
             for key, value in latest.items():
-                if key == "contrast" and set_picture_contrast(value):
+                if key == "contrast":
+                    set_picture_contrast(value)
                     continue
-                code = BRIGHTNESS if key == "brightness" else CONTRAST
                 try:
-                    self.ddc.set_vcp(code, value)
+                    self.ddc.set_vcp(BRIGHTNESS, value)
                 except DdcError:
                     self._read_back(key)
 
     def _read_back(self, key: str) -> None:
-        code = BRIGHTNESS if key == "brightness" else CONTRAST
+        if key != "brightness":
+            return
         try:
-            current, _maximum = self.ddc.get_vcp(code)
+            current, _maximum = self.ddc.get_vcp(BRIGHTNESS)
         except DdcError:
             with self._lock:
                 self.connected = False
@@ -329,10 +333,7 @@ class Service:
             self._publish(snap)
             return
         with self._lock:
-            if key == "brightness":
-                self.brightness = int(current)
-            else:
-                self.contrast = int(current)
+            self.brightness = int(current)
             self.connected = True
             self.error = DDC_ERROR
             self.preset = _match_preset(self.brightness, self.veil, self.warmth)
@@ -387,7 +388,7 @@ class Service:
     def _save_now(self) -> None:
         with self._lock:
             payload = {
-                "version": 3,
+                "version": 4,
                 "brightness": self.brightness,
                 "contrast": self.contrast,
                 "veil": self.veil,
@@ -412,11 +413,11 @@ class Service:
         if version < 2:
             # The stored backlight number never changed this panel's picture.
             data["brightness"] = 100
-        if version < 3:
-            # The stored contrast number never changed this panel's picture.
-            # 50 is the normal picture.
+        if version < 4:
+            # Earlier builds copied the monitor's DDC contrast (75) into
+            # desktop contrast, where 50 is the normal picture.
             data["contrast"] = 50
-            data["version"] = 3
+            data["version"] = 4
         return data
 
 

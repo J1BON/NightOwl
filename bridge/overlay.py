@@ -419,6 +419,8 @@ class Veil:
         self.hotkeys = up and down
         self._stay_during_peek(self.hwnd)
         self._stay_during_peek(self.tint_hwnd)
+        user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
+        user32.SetWindowDisplayAffinity(self.tint_hwnd, WDA_EXCLUDEFROMCAPTURE)
         self._preview_proc = WINEVENTPROC(self._on_preview_event)
         self._preview_hook = user32.SetWinEventHook(
             EVENT_OBJECT_SHOW,
@@ -562,6 +564,8 @@ class Veil:
         dest = POINT(geo["left"], geo["top"])
         size = SIZE(width, height)
         origin = POINT(0, 0)
+        self._stay_during_peek(hwnd)
+        user32.SetWindowDisplayAffinity(hwnd, self._capture_affinity())
         user32.ShowWindow(hwnd, 8)
         updated = False
         try:
@@ -581,8 +585,6 @@ class Veil:
         if not updated:
             user32.SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)
             user32.ShowWindow(hwnd, 8)
-        self._stay_during_peek(hwnd)
-        user32.SetWindowDisplayAffinity(hwnd, self._capture_affinity())
         self._raise_stack()
 
     def _color_dc(self, hwnd, color: int, width: int, height: int):
