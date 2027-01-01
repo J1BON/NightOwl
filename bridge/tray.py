@@ -28,7 +28,8 @@ NIN_SELECT = WM_USER
 WM_TRAY = WM_USER + 21
 WM_APP_SCROLL = 0x8000 + 9
 WM_APP_STATUS = 0x8000 + 10
-
+SM_CXSMICON = 49
+SM_CYSMICON = 50
 WH_MOUSE_LL = 14
 NIM_ADD = 0
 NIM_MODIFY = 1
@@ -158,7 +159,7 @@ def _bind() -> None:
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
     shell32.Shell_NotifyIconGetRect.argtypes = [ctypes.POINTER(NOTIFYICONIDENTIFIER), ctypes.POINTER(RECT)]
-    shell32.Shell_NotifyIconGetRect.restype = ctypes.HRESULT
+    shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
     user32.CreatePopupMenu.restype = wintypes.HMENU
     user32.DestroyMenu.argtypes = [wintypes.HMENU]
     user32.DestroyMenu.restype = wintypes.BOOL
@@ -172,6 +173,20 @@ def _bind() -> None:
     user32.GetCursorPos.restype = wintypes.BOOL
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user32.PostMessageW.restype = wintypes.BOOL
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+    dpi_for_window = getattr(user32, "GetDpiForWindow", None)
+    if dpi_for_window is not None:
+        dpi_for_window.argtypes = [wintypes.HWND]
+        dpi_for_window.restype = wintypes.UINT
+    dpi_for_system = getattr(user32, "GetDpiForSystem", None)
+    if dpi_for_system is not None:
+        dpi_for_system.argtypes = []
+        dpi_for_system.restype = wintypes.UINT
+    metrics_for_dpi = getattr(user32, "GetSystemMetricsForDpi", None)
+    if metrics_for_dpi is not None:
+        metrics_for_dpi.argtypes = [ctypes.c_int, wintypes.UINT]
+        metrics_for_dpi.restype = ctypes.c_int
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 
@@ -198,25 +213,70 @@ class Tray:
         self._hook = None
         self._hook_proc = HOOKPROC(self._mouse)
         self._wheel = 0
+        self._wheel_at = 0.0
         self._menu_at = 0.0
         self._brightness = 0
+        self._icon_size = 0
+        self._taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
         self.osd_hwnd = None
         self._osd_text = "0"
 
     def install(self, hwnd) -> bool:
         self.hwnd = hwnd
-        self._icon = self._load_icon()
+        self._add_icon()
+        if not self._hook:
+            self._hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._hook_proc, None, 0)
+        return self.ok
+
+    def reinstall(self) -> bool:
+        if not self.hwnd:
+            return False
+        self.ok = False
+        ok = self._add_icon()
+        if ok:
+            self._tip(self._brightness)
+        return ok
+
+    def refresh_dpi(self) -> None:
+        if not self.ok or not self.hwnd:
+            return
+        size = _desired_icon_size(self.hwnd)
+        if size == self._icon_size and self._icon:
+            return
+        new_icon = self._load_icon(size)
+        if not new_icon:
+            return
+        nid = self._nid(NIF_ICON)
+        nid.hIcon = new_icon
+        if shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)):
+            old_icon = self._icon
+            self._icon = new_icon
+            self._icon_size = size
+            if old_icon:
+                user32.DestroyIcon(old_icon)
+        else:
+            user32.DestroyIcon(new_icon)
+
+    def _add_icon(self) -> bool:
+        size = _desired_icon_size(self.hwnd)
+        new_icon = self._load_icon(size)
         nid = self._nid(NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP)
         nid.uCallbackMessage = WM_TRAY
-        nid.hIcon = self._icon
-        nid.szTip = "NightOwl"
+        nid.hIcon = new_icon
+        nid.szTip = f"NightOwl · {int(self._brightness)}%"
         if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+            if new_icon:
+                user32.DestroyIcon(new_icon)
             print(f"NightOwl tray icon failed ({ctypes.get_last_error()}).")
             return False
+        old_icon = self._icon
+        self._icon = new_icon
+        self._icon_size = size
+        if old_icon:
+            user32.DestroyIcon(old_icon)
         version = self._nid(0)
         version.uTimeoutOrVersion = NOTIFYICON_VERSION_4
         shell32.Shell_NotifyIconW(NIM_SETVERSION, ctypes.byref(version))
-        self._hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._hook_proc, None, 0)
         self.ok = True
         return True
 
@@ -233,10 +293,14 @@ class Tray:
         if self._icon:
             user32.DestroyIcon(self._icon)
             self._icon = None
+            self._icon_size = 0
 
     def handle(self, hwnd, msg, wparam, lparam) -> bool:
         if hwnd != self.hwnd:
             return False
+        if self._taskbar_created and msg == self._taskbar_created:
+            self.reinstall()
+            return True
         if msg == WM_TRAY:
             self._on_tray(lparam)
             return True
@@ -292,17 +356,23 @@ class Tray:
             self.on_quit()
 
     def _mouse(self, nCode, wParam, lParam):
-        if nCode >= 0 and int(wParam) == WM_MOUSEWHEEL and self.hwnd:
+        if nCode >= 0 and int(wParam) == WM_MOUSEWHEEL and self.hwnd and self.ok:
             info = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-            rect = self._icon_rect()
-            if rect is not None and _inside(info.pt.x, info.pt.y, rect):
-                delta = ctypes.c_short((int(info.mouseData) >> 16) & 0xFFFF).value
-                self._wheel += delta
-                notches = int(self._wheel / 120)
-                if notches:
-                    self._wheel -= notches * 120
-                    user32.PostMessageW(self.hwnd, WM_APP_SCROLL, 1 if notches > 0 else 0, abs(notches))
-                    return 1
+            point = POINT()
+            if user32.GetCursorPos(ctypes.byref(point)):
+                rect = self._icon_rect()
+                if rect is not None and _inside(point.x, point.y, rect):
+                    delta = ctypes.c_short((int(info.mouseData) >> 16) & 0xFFFF).value
+                    now = time.monotonic()
+                    if now - self._wheel_at > 0.6 or (self._wheel and ((self._wheel > 0) != (delta > 0))):
+                        self._wheel = 0
+                    self._wheel_at = now
+                    self._wheel += delta
+                    notches = int(self._wheel / 120)
+                    if notches:
+                        self._wheel -= notches * 120
+                        user32.PostMessageW(self.hwnd, WM_APP_SCROLL, 1 if notches > 0 else 0, abs(notches))
+                        return 1
         return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
 
     def _icon_rect(self):
@@ -311,11 +381,11 @@ class Tray:
         ident.hWnd = self.hwnd
         ident.uID = 1
         rect = RECT()
-        if shell32.Shell_NotifyIconGetRect(ctypes.byref(ident), ctypes.byref(rect)) != 0:
+        try:
+            hr = shell32.Shell_NotifyIconGetRect(ctypes.byref(ident), ctypes.byref(rect))
+        except OSError:
             return None
-        width = rect.right - rect.left
-        height = rect.bottom - rect.top
-        if width <= 0 or height <= 0 or width > 64 or height > 64:
+        if hr != 0:
             return None
         return rect
 
@@ -332,13 +402,39 @@ class Tray:
         nid.szTip = f"NightOwl · {int(brightness)}%"
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
 
-    def _load_icon(self):
+    def _load_icon(self, size: int = 32):
         path = icon_path()
         if path.is_file():
-            handle = user32.LoadImageW(None, str(path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+            handle = user32.LoadImageW(None, str(path), IMAGE_ICON, size, size, LR_LOADFROMFILE)
             if handle:
                 return handle
         return user32.LoadIconW(None, ctypes.cast(IDI_APPLICATION, wintypes.LPCWSTR))
+
+
+def _monitor_dpi(hwnd=None) -> int:
+    getter = getattr(user32, "GetDpiForWindow", None)
+    if getter is not None and hwnd:
+        dpi = int(getter(hwnd))
+        if dpi > 0:
+            return dpi
+    sys_getter = getattr(user32, "GetDpiForSystem", None)
+    if sys_getter is not None:
+        dpi = int(sys_getter())
+        if dpi > 0:
+            return dpi
+    return 96
+
+
+def _desired_icon_size(hwnd=None) -> int:
+    dpi = _monitor_dpi(hwnd)
+    getter = getattr(user32, "GetSystemMetricsForDpi", None)
+    if getter is not None:
+        cx = int(getter(SM_CXSMICON, dpi))
+        cy = int(getter(SM_CYSMICON, dpi))
+        if cx > 0 and cy > 0:
+            return max(cx, cy)
+    return max(16, int(round(16 * max(1.0, dpi / 96.0))))
+
 
 def _inside(x: int, y: int, rect: RECT) -> bool:
     return rect.left <= x < rect.right and rect.top <= y < rect.bottom

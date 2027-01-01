@@ -157,6 +157,33 @@ def geometry() -> dict:
     }
 
 
+def virtual_geometry() -> dict:
+    rectangles: list[tuple[int, int, int, int]] = []
+
+    def _enum(_hmon, _hdc, rect, _data):
+        item = rect.contents
+        rectangles.append((int(item.left), int(item.top), int(item.right), int(item.bottom)))
+        return True
+
+    callback = MONITORENUMPROC(_enum)
+    if not user32.EnumDisplayMonitors(None, None, callback, 0) or not rectangles:
+        return geometry()
+    left = min(rect[0] for rect in rectangles)
+    top = min(rect[1] for rect in rectangles)
+    right = max(rect[2] for rect in rectangles)
+    bottom = max(rect[3] for rect in rectangles)
+    return {
+        "left": left,
+        "top": top,
+        "right": right,
+        "bottom": bottom,
+        "width": right - left,
+        "height": bottom - top,
+        "refresh": 0,
+        "scale": 0,
+    }
+
+
 def identify() -> dict:
     panels = _read_edids()
     chosen = None

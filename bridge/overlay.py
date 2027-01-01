@@ -9,7 +9,7 @@ import ctypes
 import threading
 from ctypes import wintypes
 
-from bridge.monitor import geometry
+from bridge.monitor import virtual_geometry
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -25,6 +25,9 @@ WM_PAINT = 0x000F
 WM_ERASEBKGND = 0x0014
 WM_DESTROY = 0x0002
 WM_QUIT = 0x0012
+WM_DISPLAYCHANGE = 0x007E
+WM_DPICHANGED = 0x02E0
+WM_TIMER = 0x0113
 WM_APP_VEIL = 0x8000 + 7
 # Pale amber, BGR. A saturated orange reads as a solid screen once the desktop is dim.
 TINT_COLOR = 0x00B4D2FF
@@ -48,25 +51,7 @@ LWA_ALPHA = 0x02
 BLACK_BRUSH = 4
 ULW_ALPHA = 0x00000002
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
-WDA_NONE = 0
 DWMWA_EXCLUDED_FROM_PEEK = 12
-EVENT_OBJECT_SHOW = 0x8002
-EVENT_OBJECT_HIDE = 0x8003
-WINEVENT_OUTOFCONTEXT = 0x0000
-WINEVENT_SKIPOWNPROCESS = 0x0002
-# Taskbar hover previews. While one of these is up, capture-exclusion
-# makes Windows drop the shade from the monitor.
-PREVIEW_CLASSES = ("Xaml_WindowedPopupClass", "TaskListThumbnailWnd")
-WINEVENTPROC = ctypes.WINFUNCTYPE(
-    None,
-    wintypes.HANDLE,
-    wintypes.DWORD,
-    wintypes.HWND,
-    ctypes.c_long,
-    ctypes.c_long,
-    wintypes.DWORD,
-    wintypes.DWORD,
-)
 
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -273,18 +258,6 @@ def _bind() -> None:
     user32.GetWindowRect.restype = wintypes.BOOL
     user32.IsWindow.argtypes = [wintypes.HWND]
     user32.IsWindow.restype = wintypes.BOOL
-    user32.SetWinEventHook.argtypes = [
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HMODULE,
-        WINEVENTPROC,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-    ]
-    user32.SetWinEventHook.restype = wintypes.HANDLE
-    user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
-    user32.UnhookWinEvent.restype = wintypes.BOOL
     dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
     dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
     ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
@@ -307,14 +280,12 @@ class Veil:
         self._ack = threading.Event()
         self._veil_alpha = 0
         self._tint_alpha = 0
-        self._preview_holding = False
-        self._preview_hook = None
-        self._preview_proc = None
         self._amber = None
         self._surface = {}
         self._tray = None
         self.on_open = None
         self.on_quit = None
+        self.on_display_change = None
         self._thread = threading.Thread(target=self._loop, name="nightowl-veil", daemon=True)
 
     def start(self) -> None:
@@ -335,7 +306,11 @@ class Veil:
         if not self.ready.wait(2) or not self.tint_hwnd:
             return
         alpha = _warmth_alpha(warmth)
+        if wait:
+            self._ack.clear()
         user32.PostMessageW(self.tint_hwnd, WM_APP_VEIL, alpha, 1 if wait else 0)
+        if wait:
+            self._ack.wait(0.6)
 
     def note(self, brightness: int, osd: bool = True) -> None:
         from bridge.tray import WM_APP_STATUS
@@ -348,7 +323,7 @@ class Veil:
         if self.hwnd:
             self.set_level(0, wait=True)
         if self.tint_hwnd:
-            self.set_warmth(0, wait=False)
+            self.set_warmth(0, wait=True)
         if self.thread_id:
             user32.PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0)
         self._thread.join(timeout=2)
@@ -379,7 +354,7 @@ class Veil:
         osd_class.hbrBackground = gdi32.GetStockObject(BLACK_BRUSH)
         osd_class.lpszClassName = "NightOwlOsd"
         user32.RegisterClassW(ctypes.byref(osd_class))
-        geo = geometry()
+        geo = virtual_geometry()
         ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         self.hwnd = user32.CreateWindowExW(
             ex_style,
@@ -421,16 +396,6 @@ class Veil:
         self._stay_during_peek(self.tint_hwnd)
         user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
         user32.SetWindowDisplayAffinity(self.tint_hwnd, WDA_EXCLUDEFROMCAPTURE)
-        self._preview_proc = WINEVENTPROC(self._on_preview_event)
-        self._preview_hook = user32.SetWinEventHook(
-            EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_HIDE,
-            None,
-            self._preview_proc,
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
         user32.SetTimer(self.hwnd, 3, 1000, None)
         self.ready.set()
         message = MSG()
@@ -440,12 +405,13 @@ class Veil:
                 break
             user32.TranslateMessage(ctypes.byref(message))
             user32.DispatchMessageW(ctypes.byref(message))
-        if self._preview_hook:
-            user32.UnhookWinEvent(self._preview_hook)
-            self._preview_hook = None
         if self._tray is not None:
             self._tray.remove()
             self._tray = None
+        self._free_surfaces()
+        if self._amber:
+            gdi32.DeleteObject(self._amber)
+            self._amber = None
         if self.hwnd:
             user32.UnregisterHotKey(self.hwnd, HOT_UP)
             user32.UnregisterHotKey(self.hwnd, HOT_DOWN)
@@ -469,9 +435,11 @@ class Veil:
             self._apply_alpha(hwnd, alpha)
             self._ack.set()
             return 0
-        if msg == 0x0113 and int(wparam) == 3:
-            self._refresh_preview()
+        if msg == WM_TIMER and int(wparam) == 3:
             self._raise_stack()
+            return 0
+        if msg in (WM_DISPLAYCHANGE, WM_DPICHANGED):
+            self._on_display_changed()
             return 0
         if msg == WM_HOTKEY:
             step = 5 if int(wparam) == HOT_UP else -5 if int(wparam) == HOT_DOWN else 0
@@ -507,55 +475,27 @@ class Veil:
         shown = wintypes.BOOL(1)
         dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, ctypes.byref(shown), ctypes.sizeof(shown))
 
-    def _capture_affinity(self) -> int:
-        return WDA_NONE if self._preview_holding else WDA_EXCLUDEFROMCAPTURE
-
-    def _preview_open(self) -> bool:
-        found = False
-
-        @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-        def enum(hwnd, lp):
-            nonlocal found
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            name = ctypes.create_unicode_buffer(64)
-            user32.GetClassNameW(hwnd, name, 64)
-            if name.value not in PREVIEW_CLASSES:
-                return True
-            # The Win11 preview host is visible with an empty rect. The thumbnail
-            # itself is drawn by XAML, so size is not a useful filter.
-            found = True
-            return False
-
-        user32.EnumWindows(enum, 0)
-        return found
-
-    def _refresh_preview(self) -> None:
-        open_now = self._preview_open()
-        if open_now == self._preview_holding:
-            return
-        self._preview_holding = open_now
-        affinity = self._capture_affinity()
-        if self.hwnd and self._veil_alpha > 0:
-            user32.SetWindowDisplayAffinity(self.hwnd, affinity)
-        if self.tint_hwnd and self._tint_alpha > 0:
-            user32.SetWindowDisplayAffinity(self.tint_hwnd, affinity)
-
-    def _on_preview_event(self, hook, event, hwnd, id_object, id_child, thread, time_ms) -> None:
-        if not hwnd or not user32.IsWindow(hwnd):
-            return
-        name = ctypes.create_unicode_buffer(64)
-        if not user32.GetClassNameW(hwnd, name, 64):
-            return
-        if name.value not in PREVIEW_CLASSES:
-            return
-        self._refresh_preview()
+    def _on_display_changed(self) -> None:
+        if self._tray is not None:
+            self._tray.refresh_dpi()
+        if self.tint_hwnd:
+            if self._tint_alpha > 0:
+                self._apply_alpha(self.tint_hwnd, self._tint_alpha)
+            else:
+                user32.SetWindowDisplayAffinity(self.tint_hwnd, WDA_EXCLUDEFROMCAPTURE)
+        if self.hwnd:
+            if self._veil_alpha > 0:
+                self._apply_alpha(self.hwnd, self._veil_alpha)
+            else:
+                user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
+        if self.on_display_change is not None:
+            self.on_display_change()
 
     def _apply_alpha(self, hwnd, alpha: int) -> None:
         if alpha <= 0:
             user32.ShowWindow(hwnd, SW_HIDE)
             return
-        geo = geometry()
+        geo = virtual_geometry()
         width = max(1, geo["right"] - geo["left"])
         height = max(1, geo["bottom"] - geo["top"])
         color = TINT_COLOR if hwnd == self.tint_hwnd else 0
@@ -565,7 +505,9 @@ class Veil:
         size = SIZE(width, height)
         origin = POINT(0, 0)
         self._stay_during_peek(hwnd)
-        user32.SetWindowDisplayAffinity(hwnd, self._capture_affinity())
+        # Always exclude both shade and warmth overlays from screenshots,
+        # Snipping Tool, recordings, and screen sharing.
+        user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
         user32.ShowWindow(hwnd, 8)
         updated = False
         try:
@@ -586,6 +528,12 @@ class Veil:
             user32.SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)
             user32.ShowWindow(hwnd, 8)
         self._raise_stack()
+
+    def _free_surfaces(self) -> None:
+        for memory, _meta, bitmap in self._surface.values():
+            gdi32.DeleteDC(memory)
+            gdi32.DeleteObject(bitmap)
+        self._surface.clear()
 
     def _color_dc(self, hwnd, color: int, width: int, height: int):
         key = int(hwnd)

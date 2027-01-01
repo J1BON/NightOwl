@@ -504,6 +504,9 @@ export default function App() {
           <p className="text-[14px] text-muted">{state.connected ? "DDC/CI" : "No link"}</p>
         </div>
         <p className="mt-3 text-[13px] leading-5 text-muted">
+          Screenshots omit NightOwl&apos;s dimming and warmth.
+        </p>
+        <p className="mt-3 text-[13px] leading-5 text-muted">
           Made by{" "}
           <a className="credit focusable rounded-sm" href="https://jibanahammed.com/" target="_blank" rel="noreferrer">
             J1BON
@@ -627,8 +630,15 @@ function IconButton({ label, onClick, children }) {
 
 function Mark() {
   return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-      <path fill="#f0a14a" d="M14.2 2.8a8.6 8.6 0 1 0 7 14.2A7.2 7.2 0 1 1 14.2 2.8z" />
+    <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true">
+      <circle cx="16" cy="16" r="14.5" fill="#100e0c" stroke="#f0a14a" strokeWidth="1.8" />
+      <path fill="#f0a14a" d="M8.4 13.4 7.8 5.6l6.1 4.2Z M23.6 13.4l.6-7.8-6.1 4.2Z" />
+      <ellipse cx="16" cy="14.8" rx="8.4" ry="6.2" fill="#221c16" stroke="#f0a14a" strokeWidth="1.3" />
+      <circle cx="12.2" cy="15.2" r="3.4" fill="#f8f3ea" stroke="#f0a14a" strokeWidth="1.1" />
+      <circle cx="19.8" cy="15.2" r="3.4" fill="#f8f3ea" stroke="#f0a14a" strokeWidth="1.1" />
+      <circle cx="12.2" cy="15.2" r="1.6" fill="#0e0d0b" />
+      <circle cx="19.8" cy="15.2" r="1.6" fill="#0e0d0b" />
+      <path fill="#f0a14a" d="M16 16.5 18 19l-2 3.3L14 19Z" />
     </svg>
   )
 }

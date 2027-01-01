@@ -4,7 +4,7 @@ NightOwl is a Windows brightness app that lives in the system tray.
 
 By [J1BON](https://jibanahammed.com/) · [GitHub](https://github.com/J1BON) · jibanahammed8@gmail.com
 
-The brightness slider dims the desktop with a click-through shade. That is the visible control, because some monitors accept a brightness command and leave the picture unchanged. The shade stays on your screen, including while you hover a taskbar preview. Screenshots and Meet keep the normal picture, so shared text stays readable. Contrast changes the picture on the desktop. 50 is the normal image: lower looks flatter, higher looks stronger. Warmth lays a steady amber tint over the screen. Deeper dark adds more shade on top of the brightness level and stays on while the window is hidden.
+The brightness slider dims the desktop with a click-through shade. That is the visible control, because some monitors accept a brightness command and leave the picture unchanged. The shade stays on your screen, including while you hover a taskbar preview. Screenshots and screen sharing intentionally omit NightOwl's shade and warm tint, so captures do not match the dimmed display. Contrast changes the picture on the desktop. 50 is the normal image: lower looks flatter, higher looks stronger. Warmth lays a steady amber tint over the screen. Deeper dark adds more shade on top of the brightness level and stays on while the window is hidden.
 
 Closing the window hides NightOwl in the tray. Quit exits. Scrolling the tray icon changes brightness. It starts with Windows and stays in the tray.
 
@@ -22,7 +22,7 @@ NightOwl is not tied to one model. The window title comes from the monitor itsel
 
 On a monitor whose backlight follows brightness commands, the slider writes that command and also darkens the desktop. The screen can then look darker than the number alone. Set brightness to 100 to clear the shade.
 
-The shade and the warm tint cover the main display. Contrast changes the whole desktop, including a second screen. Scroll the tray icon itself to change brightness.
+The shade and warm tint cover the attached displays. Contrast changes the whole desktop. Scroll the NightOwl tray icon itself to change brightness.
 
 ## Build
 

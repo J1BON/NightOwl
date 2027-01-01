@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
+import tempfile
 import threading
 
 from bridge.ddc import BRIGHTNESS, Ddc, DdcError
 from bridge.picture import reset as reset_picture
 from bridge.picture import set_contrast as set_picture_contrast
-from bridge.gamma import Gamma, GammaError
 from bridge.monitor import describe, geometry, identify
 from bridge.overlay import Veil, raise_topmost
+
+_log = logging.getLogger("nightowl.service")
 
 VEIL_MAX = 100
 PRESETS = (
@@ -23,7 +26,6 @@ PRESETS = (
 )
 
 DDC_ERROR = "This monitor didn't answer. Turn on DDC/CI in its menu, then try again."
-GAMMA_ERROR = "Windows kept the color ramp. Warmth stays off while HDR or Night Light is holding it."
 
 
 def app_dir() -> str:
@@ -56,10 +58,10 @@ def _match_preset(brightness: int, veil: int, warmth: int) -> str | None:
 class Service:
     def __init__(self) -> None:
         self.ddc = Ddc()
-        self.gamma = Gamma(os.path.join(app_dir(), "gamma-baseline.bin"))
         self.veil_window = Veil(self.nudge_brightness, self.raise_app)
         self.veil_window.on_open = self.show_window
         self.veil_window.on_quit = self.request_quit
+        self.veil_window.on_display_change = self._on_display_change
         self.allow_close = False
         self.hub_listeners: list[queue.Queue] = []
         self._listeners_lock = threading.Lock()
@@ -86,11 +88,8 @@ class Service:
         self._closed = False
 
     def start(self) -> None:
-        try:
-            self.gamma.present(0, 0)
-        except GammaError:
-            pass
-        reset_picture()
+        if not reset_picture():
+            _log.error("The contrast color effect could not be reset before startup.")
         self.veil_window.start()
         self._worker.start()
         self.refresh_monitor(apply_saved=True)
@@ -99,16 +98,25 @@ class Service:
         if self._closed:
             return
         self._closed = True
+        if self._save_timer:
+            self._save_timer.cancel()
+            self._save_timer = None
         self.veil_window.stop()
-        try:
-            self.gamma.present(0, 0)
-        except GammaError:
-            pass
-        reset_picture()
+        self._hw.put(None)
+        if self._worker.is_alive() and threading.current_thread() is not self._worker:
+            self._worker.join(timeout=2)
+        if not reset_picture():
+            _log.error("The contrast color effect could not be reset during shutdown.")
         if self._touched:
             self._save_now()
         self.ddc.close()
-        self._hw.put(None)
+
+    def _on_display_change(self) -> None:
+        info = describe(identify(), geometry())
+        with self._lock:
+            self.monitor = info
+            snap = self._snapshot()
+        self._publish(snap)
 
     def attach_window(self, window) -> None:
         self._window = window
@@ -147,14 +155,17 @@ class Service:
                 self.monitor = info
                 self.error = DDC_ERROR
                 if apply_saved:
+                    self.brightness = _clamp(int(self._saved.get("brightness", 100)), self.brightness_max)
                     self.contrast = _clamp(int(self._saved.get("contrast", 50)), 100)
                     self.veil = _clamp(int(self._saved.get("veil", 0) or 0), VEIL_MAX)
                     self.warmth = _clamp(int(self._saved.get("warmth", 0) or 0), 100)
+                    self.preset = _match_preset(self.brightness, self.veil, self.warmth)
                 contrast_value = self.contrast
                 veil_level = self.veil
                 warmth_level = self.warmth
                 snap = self._snapshot()
-            self._hw.put(("contrast", contrast_value))
+            if contrast_value != 50:
+                self._hw.put(("contrast", contrast_value))
             self._paint(snap["brightness"], veil_level, warmth_level)
             self.veil_window.note(snap["brightness"], osd=False)
             self._publish(snap)
@@ -186,7 +197,8 @@ class Service:
 
         if saved_brightness is not None and brightness != int(current):
             self._hw.put(("brightness", brightness))
-        self._hw.put(("contrast", contrast_value))
+        if contrast_value != 50:
+            self._hw.put(("contrast", contrast_value))
         self._paint(snap["brightness"], snap["veil"], saved_warmth)
         self.veil_window.note(snap["brightness"], osd=False)
         self._publish(snap)
@@ -227,8 +239,15 @@ class Service:
         preset = next((item for item in PRESETS if item["id"] == preset_id), None)
         if preset is None:
             raise KeyError(preset_id)
+        with self._lock:
+            connected = self.connected
+            brightness = self.brightness
         return self.apply(
-            {"brightness": preset["brightness"], "veil": preset["veil"], "warmth": preset["warmth"]}
+            {
+                "brightness": preset["brightness"] if connected else brightness,
+                "veil": preset["veil"],
+                "warmth": preset["warmth"],
+            }
         )
 
     def nudge_brightness(self, delta: int) -> None:
@@ -296,7 +315,8 @@ class Service:
         while True:
             item = self._hw.get()
             if item is None:
-                reset_picture()
+                if not reset_picture():
+                    _log.error("The contrast color effect could not be reset by the hardware worker.")
                 return
             pending = [item]
             while True:
@@ -305,7 +325,8 @@ class Service:
                 except queue.Empty:
                     break
                 if nxt is None:
-                    reset_picture()
+                    if not reset_picture():
+                        _log.error("The contrast color effect could not be reset by the hardware worker.")
                     return
                 pending.append(nxt)
             latest: dict[str, int] = {}
@@ -379,6 +400,7 @@ class Service:
                     pass
 
     def _schedule_save(self) -> None:
+        self._touched = True
         if self._save_timer:
             self._save_timer.cancel()
         self._save_timer = threading.Timer(0.35, self._save_now)
@@ -394,31 +416,88 @@ class Service:
                 "veil": self.veil,
                 "warmth": self.warmth,
             }
+        temp_path = None
         try:
-            with open(self._settings_path, "w", encoding="utf-8") as handle:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=os.path.dirname(self._settings_path),
+                prefix=".settings-",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temp_path = handle.name
                 json.dump(payload, handle, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, self._settings_path)
+            temp_path = None
             self._saved = payload
-        except OSError:
-            pass
+        except OSError as exc:
+            _log.error("Could not save NightOwl settings: %s", exc)
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    _log.warning("Could not remove temporary settings file: %s", exc)
 
     def _read_settings(self) -> dict:
         try:
             with open(self._settings_path, encoding="utf-8") as handle:
                 data = json.load(handle)
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
+            return {}
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            _log.warning("Ignoring unreadable NightOwl settings: %s", exc)
             return {}
         if not isinstance(data, dict):
+            _log.warning("Ignoring NightOwl settings that are not a JSON object.")
             return {}
-        version = int(data.get("version", 1) or 1)
+        version = _saved_integer(data.get("version", 1))
+        if version is None or version < 1 or version > 4:
+            _log.warning("Ignoring NightOwl settings with an unsupported version.")
+            return {}
+        normalized = {"version": 4}
         if version < 2:
             # The stored backlight number never changed this panel's picture.
-            data["brightness"] = 100
+            normalized["brightness"] = 100
+        elif "brightness" in data:
+            value = _saved_integer(data["brightness"])
+            if value is not None:
+                normalized["brightness"] = _clamp(value, 65535)
+            else:
+                _log.warning("Ignoring invalid saved brightness.")
         if version < 4:
             # Earlier builds copied the monitor's DDC contrast (75) into
             # desktop contrast, where 50 is the normal picture.
-            data["contrast"] = 50
-            data["version"] = 4
-        return data
+            normalized["contrast"] = 50
+        elif "contrast" in data:
+            value = _saved_integer(data["contrast"])
+            if value is not None:
+                normalized["contrast"] = _clamp(value, 100)
+            else:
+                _log.warning("Ignoring invalid saved contrast.")
+        for key in ("veil", "warmth"):
+            if key in data:
+                value = _saved_integer(data[key])
+                if value is not None:
+                    normalized[key] = _clamp(value, 100)
+                else:
+                    _log.warning("Ignoring invalid saved %s.", key)
+        return normalized
+
+
+def _saved_integer(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
 
 
 def _window_handle(window):

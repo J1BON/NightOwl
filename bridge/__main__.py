@@ -119,10 +119,41 @@ def open_window(service: Service, url: str, hidden: bool = False) -> None:
     webview.start(ready)
 
 
+def run_check() -> None:
+    """Print the active color state for diagnosis, then exit.
+
+    Screenshots capture the DWM framebuffer: the magnification color effect
+    (contrast) is composited into them, and a gamma ramp is applied after
+    composition, so a leftover ramp tints every capture. This dump shows both
+    at a glance. It reads state only; nothing is installed or changed.
+    """
+    from bridge import picture
+    from bridge.gamma import GammaError, identity_ramp, read_ramp
+
+    try:
+        ramp = read_ramp()
+    except GammaError as exc:
+        print(f"gamma ramp: unreadable ({exc})")
+        return
+    identity = identity_ramp()
+    same = bytes(ramp) == bytes(identity)
+    print(f"gamma ramp: {'identity (clean)' if same else 'NON-IDENTICAL — a tint or dim ramp is active'}")
+    if not same:
+        print(f"  red[128]={ramp[128]} green[128]={ramp[256 + 128]} blue[128]={ramp[512 + 128]}")
+        print("  NightOwl does not change the gamma ramp; it may belong to Windows,")
+        print("  another display tool, or a previous NightOwl version.")
+    print(f"magnification color effect: {'initialized' if picture._ready else 'not initialized (contrast neutral)'}")
+    print("contrast state lives in the running app's UI; 50 means the effect is released.")
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     enable_dpi()
     configure_stdio()
+    if "--check" in argv:
+        # Pure diagnostic: no mutex, no service, no port. Works while the app runs.
+        run_check()
+        return 0
     if not acquire_single_instance():
         print("NightOwl is already open.")
         return 0

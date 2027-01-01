@@ -7,7 +7,7 @@ import mimetypes
 import queue
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 HOST = "127.0.0.1"
 PORT = 8734
@@ -30,6 +30,20 @@ def as_int(value) -> int:
     if isinstance(value, float) and not value.is_integer():
         raise ValueError("expected a whole number")
     return int(value)
+
+
+class RequestBodyError(ValueError):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
 
 
 def make_handler(service, dist: Path | None):
@@ -85,19 +99,37 @@ def make_handler(service, dist: Path | None):
             except KeyError:
                 self._send_json(404, {"error": "Unknown preset"})
                 return
+            except RequestBodyError as exc:
+                self.close_connection = True
+                self._send_json(exc.status, {"error": str(exc)})
+                return
             except (ValueError, json.JSONDecodeError):
                 self._send_json(400, {"error": "That value isn't a whole number."})
                 return
             self._send_json(404, {"error": "Not found"})
 
         def _body(self) -> dict:
-            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None:
+                raise RequestBodyError("Content-Length is required.", 411)
+            else:
+                try:
+                    length = int(raw_length)
+                except ValueError as exc:
+                    raise RequestBodyError("Invalid Content-Length.") from exc
+            if length < 0:
+                raise RequestBodyError("Invalid Content-Length.")
             if length > 100_000:
-                raise ValueError("too large")
+                raise RequestBodyError("Request body is too large.", 413)
             raw = self.rfile.read(length) if length else b"{}"
-            data = json.loads(raw.decode("utf-8") or "{}")
+            if len(raw) != length:
+                raise RequestBodyError("Request body ended unexpectedly.")
+            try:
+                data = json.loads(raw.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RequestBodyError("Request body must be valid UTF-8 JSON.") from exc
             if not isinstance(data, dict):
-                raise ValueError("object required")
+                raise RequestBodyError("Request body must be a JSON object.")
             return data
 
         def _events(self):
@@ -131,9 +163,12 @@ def make_handler(service, dist: Path | None):
                 self.end_headers()
                 self.wfile.write(data)
                 return
-            rel = path.lstrip("/") or "index.html"
-            candidate = (root / rel).resolve()
-            if not str(candidate).startswith(str(root)) or not candidate.is_file():
+            rel = unquote(path).lstrip("/") or "index.html"
+            try:
+                candidate = (root / rel).resolve()
+            except (OSError, RuntimeError, ValueError):
+                candidate = root / "index.html"
+            if not _is_within(candidate, root) or not candidate.is_file():
                 candidate = root / "index.html"
             mime = EXTRA_TYPES.get(candidate.suffix.lower()) or mimetypes.guess_type(candidate.name)[0]
             payload = candidate.read_bytes()
@@ -156,7 +191,17 @@ def make_handler(service, dist: Path | None):
     return Handler
 
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        import sys
+
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def serve(service, dist: Path | None) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((HOST, PORT), make_handler(service, dist))
+    server = QuietThreadingHTTPServer((HOST, PORT), make_handler(service, dist))
     server.daemon_threads = True
     return server
